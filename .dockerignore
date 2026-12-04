@@ -1,0 +1,17 @@
+.git
+.gitignore
+data/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.venv/
+venv/
+.tmp/
+tests/
+scripts/
+*.md
+Dockerfile
+docker-compose.yml
+.dockerignore

@@ -1,0 +1,4 @@
+# 本地测试与演练脚本依赖（容器运行时只需要 requirements.txt）
+pytest==9.2.0
+requests==2.32.5
+PyYAML==6.0.2

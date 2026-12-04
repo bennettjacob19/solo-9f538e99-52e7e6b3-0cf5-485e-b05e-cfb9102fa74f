@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 运行时数据（容器内挂载卷；本地直跑默认落在 ./data）
+/data/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 临时与日志
+/tmp/
+*.log
+.DS_Store

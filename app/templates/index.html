@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%232563eb'/%3E%3Ctext x='50' y='70' font-size='54' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3ED%3C/text%3E%3C/svg%3E">
+  <title>崩溃转储归档台 · Crash Dump Archive</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">DMP</div>
+        <div>
+          <h1>崩溃转储归档台</h1>
+          <p class="subtitle">按服务与构建号归档 · 首份核验通过者交付 · 并行分段上传 / 暂停 / 断线归还</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="health-badge" class="badge badge-ghost">连接中…</span>
+        <button id="btn-refresh" class="btn btn-ghost" type="button">刷新数据</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 容量与额度 -->
+    <section class="panel quota-panel" aria-label="容量额度">
+      <div class="panel-head">
+        <h2>正文容量额度</h2>
+        <span class="muted">归档实存与在途暂存共用同一上限；断开 / 超时 / 确认取走后归还</span>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-card">
+          <div class="stat-label">容量上限</div>
+          <div class="stat-value" id="q-limit">–</div>
+          <div class="stat-sub" id="q-limit-bytes">– bytes</div>
+        </div>
+        <div class="stat-card stat-stored">
+          <div class="stat-label">实存字节（已核验归档）</div>
+          <div class="stat-value" id="q-stored">–</div>
+          <div class="stat-sub" id="q-stored-bytes">– bytes</div>
+        </div>
+        <div class="stat-card stat-reserved">
+          <div class="stat-label">预留字节（在途暂存）</div>
+          <div class="stat-value" id="q-reserved">–</div>
+          <div class="stat-sub" id="q-reserved-bytes">– bytes</div>
+        </div>
+        <div class="stat-card stat-available">
+          <div class="stat-label">可用额度</div>
+          <div class="stat-value" id="q-available">–</div>
+          <div class="stat-sub" id="q-available-bytes">– bytes</div>
+        </div>
+      </div>
+      <div class="quota-bar" id="quota-bar" role="img" aria-label="额度占用条">
+        <div class="quota-seg quota-seg-stored" id="bar-stored" style="width:0%"></div>
+        <div class="quota-seg quota-seg-reserved" id="bar-reserved" style="width:0%"></div>
+      </div>
+      <div class="legend">
+        <span><i class="dot dot-stored"></i>实存 <b id="legend-stored">0</b></span>
+        <span><i class="dot dot-reserved"></i>预留/暂存 <b id="legend-reserved">0</b></span>
+        <span><i class="dot dot-free"></i>可用 <b id="legend-free">0</b></span>
+        <span class="legend-tip">开传时按“实存+预留+声明总长”预检；接收分段时逐段复核，超额会在中途退回。</span>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <!-- 上传表单 -->
+      <section class="panel upload-panel" aria-label="新建上报">
+        <div class="panel-head">
+          <h2>新建转储上报</h2>
+          <span class="muted">可多次加入，多个上传并行传输</span>
+        </div>
+        <form id="upload-form" class="form-grid" autocomplete="off">
+          <label class="field">
+            <span>服务 <em>*</em></span>
+            <input id="service" name="service" list="service-options" value="pay-gateway" required>
+            <datalist id="service-options">
+              {% for s in services %}
+              <option value="{{ s.slug }}">{{ s.label }} · {{ s.description }}</option>
+              {% endfor %}
+            </datalist>
+            <small class="field-hint" id="service-hint">{{ services[0].label }}：{{ services[0].description }}</small>
+          </label>
+
+          <label class="field">
+            <span>构建号 <em>*</em>
+              <button type="button" id="btn-unique-build" class="link-btn">生成唯一号</button>
+            </span>
+            <input id="build" name="build" list="build-options" placeholder="例如 v2.1.0-rc3 / drill-001" required>
+            <datalist id="build-options"></datalist>
+          </label>
+
+          <label class="field">
+            <span>上报来源</span>
+            <select id="source-mode">
+              <option value="sample">生成内置样例转储（浏览器内造数并计算 SHA-256）</option>
+              <option value="file">选择本机转储文件</option>
+            </select>
+          </label>
+
+          <label class="field" id="file-field" hidden>
+            <span>转储文件</span>
+            <input id="file-input" type="file">
+            <small class="field-hint">文件不会整份上传：先报总长度与 SHA-256，再按分段发送。</small>
+          </label>
+
+          <label class="field" id="sample-field">
+            <span>样例大小</span>
+            <select id="sample-size">
+              <option value="262144">256 KiB</option>
+              <option value="1048576" selected>1 MiB</option>
+              <option value="4194304">4 MiB</option>
+              <option value="16777216">16 MiB</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>分段大小</span>
+            <select id="chunk-size">
+              <option value="65536">64 KiB（便于演练中断）</option>
+              <option value="262144">256 KiB</option>
+              <option value="524288" selected>512 KiB（默认）</option>
+              <option value="1048576">1 MiB</option>
+              <option value="4194304">4 MiB</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>段间延迟（模拟慢链路）</span>
+            <select id="chunk-delay">
+              <option value="0">无延迟</option>
+              <option value="50">50 ms / 段</option>
+              <option value="200" selected>200 ms / 段</option>
+              <option value="500">500 ms / 段</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>值班员 / 上报人（可选）</span>
+            <input id="reporter" placeholder="例如 夜班-小林">
+          </label>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="btn-add-upload">加入并行上传</button>
+            <button type="button" class="btn btn-accent" id="btn-pair">⚡ 同组交错双发（自动造两份不同样例）</button>
+          </div>
+          <p class="protocol-note">
+            协议：<code>POST /api/uploads</code>（总长度 + SHA-256）→
+            <code>POST /api/uploads/{id}/chunks/{seq}</code> 分段 →
+            <code>POST /api/uploads/{id}/complete</code> 核验归档；
+            可 <code>pause/resume</code>、<code>abort</code> 断开。
+          </p>
+        </form>
+      </section>
+
+      <!-- 上传卡片 -->
+      <section class="panel uploads-panel" aria-label="进行中的上传">
+        <div class="panel-head">
+          <h2>并行上传任务</h2>
+          <span class="muted" id="upload-count">0 个任务</span>
+        </div>
+        <div id="upload-cards" class="upload-cards">
+          <div class="empty-hint" id="upload-empty">
+            还没有上传任务。选择两个内置服务之一、填构建号，点击“加入并行上传”；
+            也可直接用“同组交错双发”演练两份上报竞争同一组首份名额。
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 归档区 -->
+    <section class="panel archive-panel" aria-label="归档列表">
+      <div class="panel-head">
+        <h2>归档区（按服务 / 构建号）</h2>
+        <div class="head-actions">
+          <label class="auto-refresh"><input type="checkbox" id="auto-refresh" checked> 3 秒自动刷新</label>
+          <button class="btn btn-ghost" id="btn-refresh-2" type="button">立即刷新</button>
+        </div>
+      </div>
+      <div id="archive-groups" class="groups">
+        <div class="empty-hint">加载归档列表中…</div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <p>崩溃转储归档台 · Flask + SQLite + Docker Compose · 只交付每个服务/构建的首份核验通过转储</p>
+      <p class="muted">API：<code>/api/services</code> · <code>/api/quota</code> · <code>/api/archive</code> · <code>/healthz</code></p>
+    </footer>
+  </main>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script>window.__SERVICES__ = {{ services | tojson }};</script>
+  <script src="/static/sha256.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

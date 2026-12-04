@@ -1,0 +1,32 @@
+services:
+  archive:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: crash-dump-archive:1.0
+    container_name: crash-dump-archive
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # 正文容量上限 256 MiB：归档实存 + 在途暂存共用；可用宿主环境覆盖做小额度演练
+      BODY_QUOTA_BYTES: "${BODY_QUOTA_BYTES:-268435456}"
+      DATA_DIR: /data
+      DEFAULT_CHUNK_SIZE: "524288"
+      MAX_CHUNK_BYTES: "8388608"
+      # 会话超过 300s 没有分段/心跳即判定断线，回收暂存并归还额度
+      UPLOAD_STALE_SECONDS: "300"
+      REAPER_INTERVAL_SECONDS: "20"
+      SEED_SAMPLES: "${SEED_SAMPLES:-1}"
+    volumes:
+      - archive-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
+
+volumes:
+  archive-data:
+    name: crash-dump-archive-data
