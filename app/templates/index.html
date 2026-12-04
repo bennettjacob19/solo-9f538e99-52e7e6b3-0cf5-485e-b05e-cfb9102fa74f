@@ -14,7 +14,7 @@
         <div class="brand-mark">DMP</div>
         <div>
           <h1>崩溃转储归档台</h1>
-          <p class="subtitle">按服务与构建号归档 · 首份核验通过者交付 · 并行分段上传 / 暂停 / 断线归还</p>
+          <p class="subtitle">按服务与构建号归档 · 首份核验通过者交付 · 并行分段上传 / 稀疏空洞 / 暂停 / 断线归还</p>
         </div>
       </div>
       <div class="topbar-right">
@@ -41,6 +41,7 @@
           <div class="stat-label">实存字节（已核验归档）</div>
           <div class="stat-value" id="q-stored">–</div>
           <div class="stat-sub" id="q-stored-bytes">– bytes</div>
+          <div class="stat-sub" id="q-stored-logical">–</div>
         </div>
         <div class="stat-card stat-reserved">
           <div class="stat-label">预留字节（在途暂存）</div>
@@ -97,23 +98,41 @@
             <select id="source-mode">
               <option value="sample">生成内置样例转储（浏览器内造数并计算 SHA-256）</option>
               <option value="file">选择本机转储文件</option>
+              <option value="sparse-sample">生成稀疏样例转储（尾段大量零值）</option>
             </select>
           </label>
 
+          <label class="field sparse-toggle">
+            <span>稀疏上报（转储大半是零值）</span>
+            <label class="check-row">
+              <input type="checkbox" id="sparse-mode">
+              启用：固定 {{ sparse_chunk_human }} 分段（末段按实长），全零段只传空洞标记
+            </label>
+            <select id="sparse-hole-mode" class="sparse-hole-mode" disabled>
+              <option value="stream" selected>随传随报：逐段识别全零段并即时报空洞</option>
+              <option value="batch">开传批量申报：先扫描全零段，一次报备</option>
+            </select>
+            <small class="field-hint">
+              单份逻辑大小 ≤ {{ sparse_max_human }}；稀疏件按已收数据段长度计占用（空洞不计）。
+              选择本机文件时按 {{ sparse_chunk_human }} 切段并自动识别全零段。
+            </small>
+          </label>
           <label class="field" id="file-field" hidden>
             <span>转储文件</span>
             <input id="file-input" type="file">
-            <small class="field-hint">文件不会整份上传：先报总长度与 SHA-256，再按分段发送。</small>
+            <small class="field-hint">文件不会整份上传：先报总长度与 SHA-256，再按分段发送。勾选“稀疏上报”时按 64 KiB 切段并识别全零段。</small>
           </label>
 
           <label class="field" id="sample-field">
-            <span>样例大小</span>
+            <span>样例大小 / 逻辑大小</span>
             <select id="sample-size">
               <option value="262144">256 KiB</option>
               <option value="1048576" selected>1 MiB</option>
               <option value="4194304">4 MiB</option>
               <option value="16777216">16 MiB</option>
+              <option value="67108864">64 MiB</option>
             </select>
+            <small class="field-hint">稀疏上报时这里指逻辑大小（含空洞）。</small>
           </label>
 
           <label class="field">
@@ -147,8 +166,9 @@
             <button type="button" class="btn btn-accent" id="btn-pair">⚡ 同组交错双发（自动造两份不同样例）</button>
           </div>
           <p class="protocol-note">
-            协议：<code>POST /api/uploads</code>（总长度 + SHA-256）→
-            <code>POST /api/uploads/{id}/chunks/{seq}</code> 分段 →
+            协议：<code>POST /api/uploads</code>（总长度 + SHA-256，稀疏件带 <code>sparse:true</code>）→
+            <code>POST /api/uploads/{id}/chunks/{seq}</code> 数据段 /
+            <code>POST /api/uploads/{id}/holes/{seq}</code> 空洞标记 →
             <code>POST /api/uploads/{id}/complete</code> 核验归档；
             可 <code>pause/resume</code>、<code>abort</code> 断开。
           </p>
@@ -193,6 +213,14 @@
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script>window.__SERVICES__ = {{ services | tojson }};</script>
+  <script>
+    window.__SPARSE__ = {
+      maxBytes: {{ sparse_max_bytes }},
+      maxHuman: {{ sparse_max_human | tojson }},
+      chunkBytes: {{ sparse_chunk_size }},
+      chunkHuman: {{ sparse_chunk_human | tojson }}
+    };
+  </script>
   <script src="/static/sha256.js"></script>
   <script src="/static/app.js"></script>
 </body>

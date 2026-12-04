@@ -37,6 +37,9 @@ class Settings:
     reaper_enabled: bool = True
     # 启动时是否播种两个内置服务的样例转储
     seed_samples: bool = True
+    # 稀疏上报：单份逻辑大小上限与固定分段大小（题目要求 64 MiB / 64 KiB）
+    sparse_max_bytes: int = 64 * 1024 * 1024
+    sparse_chunk_size: int = 64 * 1024
 
     @property
     def max_request_bytes(self) -> int:
@@ -60,6 +63,8 @@ class Settings:
             reaper_interval_seconds=_env_int_from(env, "REAPER_INTERVAL_SECONDS", 20),
             reaper_enabled=env.get("REAPER_ENABLED", "1") not in ("0", "false", "False"),
             seed_samples=env.get("SEED_SAMPLES", "1") not in ("0", "false", "False"),
+            sparse_max_bytes=_env_int_from(env, "SPARSE_MAX_LOGICAL_BYTES", 64 * 1024 * 1024),
+            sparse_chunk_size=_env_int_from(env, "SPARSE_CHUNK_BYTES", 64 * 1024),
         )
 
 

@@ -22,10 +22,12 @@ CORE_LOG="$WORK/core-gunicorn.log"
 QUOTA_LOG="$WORK/quota-gunicorn.log"
 CORE_PID=""
 QUOTA_PID=""
+SPARSE_PID=""
 
 cleanup() {
   [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null || true
   [ -n "$QUOTA_PID" ] && kill "$QUOTA_PID" 2>/dev/null || true
+  [ -n "$SPARSE_PID" ] && kill "$SPARSE_PID" 2>/dev/null || true
   wait 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -114,6 +116,34 @@ echo "---------- 3a. 跨服务优先级 + 接收途中退回 + 取走恢复 ----
 run_e2e quota --base "$QUOTA_BASE"
 QUOTA_RC=$?
 
+echo
+echo "---------- 3b. 稀疏上报：末尾空洞 + 逻辑大小超额度 ----------"
+# 独立的空数据小额度服务，避免 3a 留下的 80KB 实存影响稀疏场景算术
+SPARSE_PORT=8013
+SPARSE_BASE="http://127.0.0.1:${SPARSE_PORT}"
+SPARSE_LOG="$WORK/sparse-gunicorn.log"
+mkdir -p "$WORK/sparse-data"
+if [ "$HAS_GUNICORN" -eq 1 ]; then
+  DATA_DIR="$WORK/sparse-data" \
+  BODY_QUOTA_BYTES=100000 \
+  UPLOAD_STALE_SECONDS=30 \
+  REAPER_INTERVAL_SECONDS=10 \
+  SEED_SAMPLES=0 \
+  "$PY" -m gunicorn -w 1 -k gthread --threads 16 \
+    --bind "127.0.0.1:${SPARSE_PORT}" --access-logfile - --error-logfile "$SPARSE_LOG" \
+    app.wsgi:app &
+  SPARSE_PID=$!
+else
+  DATA_DIR="$WORK/sparse-data" BODY_QUOTA_BYTES=100000 \
+    "$PY" -m app.wsgi >"$SPARSE_LOG" 2>&1 &
+  SPARSE_PID=$!
+fi
+run_e2e wait --base "$SPARSE_BASE" --timeout 40 || { echo "稀疏服务启动失败，日志:"; tail -50 "$SPARSE_LOG"; exit 1; }
+run_e2e sparse --base "$SPARSE_BASE"
+SPARSE_RC=$?
+kill "$SPARSE_PID" 2>/dev/null || true
+SPARSE_PID=""
+
 cleanup
 trap - EXIT
 
@@ -144,14 +174,15 @@ echo "############################################################"
 echo "# 核对结果汇总"
 echo "  pytest        : $([ "$PYTEST_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e core      : $([ "$CORE_RC" -eq 0 ] && echo PASS || echo FAIL)"
+echo "  e2e sparse    : $([ "$SPARSE_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e seedcheck : $([ "$SEED_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e quota     : $([ "$QUOTA_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  compose yaml  : $([ "$YAML_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  临时工作目录  : $WORK"
 echo "############################################################"
 
-if [ "$PYTEST_RC" -eq 0 ] && [ "$CORE_RC" -eq 0 ] && [ "$SEED_RC" -eq 0 ] \
-   && [ "$QUOTA_RC" -eq 0 ] && [ "$YAML_RC" -eq 0 ]; then
+if [ "$PYTEST_RC" -eq 0 ] && [ "$CORE_RC" -eq 0 ] && [ "$SPARSE_RC" -eq 0 ] \
+   && [ "$SEED_RC" -eq 0 ] && [ "$QUOTA_RC" -eq 0 ] && [ "$YAML_RC" -eq 0 ]; then
   echo "ALL CHECKS PASSED"
   exit 0
 fi

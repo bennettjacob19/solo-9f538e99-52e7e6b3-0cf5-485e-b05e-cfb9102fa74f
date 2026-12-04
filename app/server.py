@@ -121,6 +121,10 @@ def create_app(settings: Settings | None = None) -> Flask:
             default_chunk_size=settings.default_chunk_size,
             quota_limit=settings.quota_bytes,
             quota_limit_human=human_bytes(settings.quota_bytes),
+            sparse_max_bytes=settings.sparse_max_bytes,
+            sparse_max_human=human_bytes(settings.sparse_max_bytes),
+            sparse_chunk_size=settings.sparse_chunk_size,
+            sparse_chunk_human=human_bytes(settings.sparse_chunk_size),
         )
 
     @app.get("/healthz")
@@ -132,6 +136,10 @@ def create_app(settings: Settings | None = None) -> Flask:
                 "time": time.time(),
                 "quota": q,
                 "service_count": len(SERVICE_CATALOG),
+                "sparse": {
+                    "max_logical_bytes": settings.sparse_max_bytes,
+                    "chunk_bytes": settings.sparse_chunk_size,
+                },
             }
         )
 
@@ -165,6 +173,8 @@ def create_app(settings: Settings | None = None) -> Flask:
             chunk_size=body.get("chunk_size"),
             reporter=body.get("reporter") if isinstance(body.get("reporter"), str) else None,
             note=body.get("note") if isinstance(body.get("note"), str) else None,
+            sparse=body.get("sparse", False),
+            hole_seqs=body.get("hole_seqs"),
         )
         return jsonify(status), 201
 
@@ -173,6 +183,11 @@ def create_app(settings: Settings | None = None) -> Flask:
         data = request.get_data(cache=False)
         status = storage.put_chunk(uid, seq, data)
         return jsonify(status)
+
+    @app.post("/api/uploads/<uid>/holes/<int:seq>")
+    def api_hole(uid: str, seq: int):
+        # 稀疏上报：全零段只传空洞标记（无请求体）
+        return jsonify(storage.put_hole(uid, seq))
 
     @app.get("/api/uploads/<uid>")
     def api_upload_status(uid: str):

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -30,6 +31,56 @@ def blob(n: int, seed: int = 0) -> bytes:
     import random
 
     return random.Random(seed).randbytes(n)
+
+
+def sparse_blob(size: int, data_ranges: list[tuple[int, int]], seed: int = 0) -> bytes:
+    """构造稀疏转储：只在给定 [start, end) 区间写非零字节，其余为 0。"""
+    import random
+
+    buf = bytearray(size)
+    rng = random.Random(seed)
+    for start, end in data_ranges:
+        n = min(end, size) - start
+        if n > 0:
+            buf[start : start + n] = rng.randbytes(n)
+    return bytes(buf)
+
+
+SPARSE_CS = 64 * 1024
+
+
+def sparse_init(client, service, build, data, holes=None, sha=None, **extra):
+    return client.post(
+        "/api/uploads",
+        json={
+            "service": service,
+            "build": build,
+            "size": len(data),
+            "sha256": sha or hashlib.sha256(data).hexdigest(),
+            "sparse": True,
+            "hole_seqs": holes,
+            **extra,
+        },
+    )
+
+
+def sparse_send(client, uid, data, hole_seqs, data_seqs=None):
+    """按 64KiB 分段：hole_seqs 报空洞，其余（或 data_seqs 指定）发数据段。"""
+    count = (len(data) + SPARSE_CS - 1) // SPARSE_CS
+    targets = sorted(set(range(count) if data_seqs is None else data_seqs) | set(hole_seqs))
+    out = []
+    for seq in targets:
+        if seq in hole_seqs:
+            r = client.post(f"/api/uploads/{uid}/holes/{seq}")
+        else:
+            part = data[seq * SPARSE_CS : (seq + 1) * SPARSE_CS]
+            r = client.post(
+                f"/api/uploads/{uid}/chunks/{seq}",
+                data=part,
+                content_type="application/octet-stream",
+            )
+        out.append((seq, r))
+    return out
 
 
 @dataclass
@@ -575,3 +626,232 @@ def test_seed_samples_creates_two_builtin_groups(tmp_path):
     again = seed_samples(storage)
     assert all(r["skipped"] for r in again)
     storage.close()
+
+
+# ================================================================= sparse upload
+def test_sparse_trailing_hole_logical_over_quota_archives(tmp_path):
+    """逻辑大小超额度、末尾是空洞：按数据段长度计占用，仍可入档且下载字节一致。"""
+    settings = Settings(
+        data_dir=tmp_path / "sparse-data",
+        quota_bytes=200_000,  # 200KB 额度，逻辑大小 8MiB 远超额度
+        default_chunk_size=4096,
+        max_chunk_bytes=65_536,
+        reaper_enabled=False,
+        seed_samples=False,
+    )
+    app = create_app(settings)
+    c = app.test_client()
+    storage = app.extensions["storage"]
+
+    size = 8 * 1024 * 1024  # 8 MiB 逻辑大小，128 个 64KiB 段
+    # 仅前 2 段有数据（128KiB），第 2 段起直到末尾全部是空洞
+    data = sparse_blob(size, [(0, 128 * 1024)], seed=71)
+    sha = hashlib.sha256(data).hexdigest()
+
+    r = sparse_init(c, "pay-gateway", "sparse-tail", data)
+    assert r.status_code == 201, r.get_data(as_text=True)
+    body = r.get_json()
+    uid = body["upload_id"]
+    assert body["sparse"] is True
+    assert body["chunk_size"] == SPARSE_CS
+    assert body["chunk_count"] == 128
+
+    q = storage.quota()
+    # 开传不按逻辑大小预检，数据段够放即可
+    assert q["reserved_bytes"] == 0
+
+    # 两个数据段 + 126 个空洞（随传随报）
+    send_chunks_res = sparse_send(c, uid, data, set(range(2, 128)), data_seqs=range(2))
+    for seq, rr in send_chunks_res:
+        assert rr.status_code == 200, (seq, rr.get_data(as_text=True))
+
+    q = storage.quota()
+    assert q["reserved_bytes"] == 128 * 1024  # 只计数据段
+    st = c.get(f"/api/uploads/{uid}").get_json()
+    assert st["received_bytes"] == 128 * 1024
+    assert st["hole_seq_count"] == 126
+    assert st["hole_bytes"] == (size - 128 * 1024)
+    assert st["next_seq"] == 128 and st["missing_seqs"] == []
+
+    comp = c.post(f"/api/uploads/{uid}/complete")
+    assert comp.status_code == 200, comp.get_data(as_text=True)
+    assert comp.get_json()["result"] == "archived"
+
+    # 归档占用按数据段长度（128KiB），而非 8MiB
+    q = storage.quota()
+    assert q["stored_bytes"] == 128 * 1024
+    assert q["stored_logical_bytes"] == size
+
+    dump = storage._get_dump_row(uid)
+    assert dump["sparse"] == 1
+    assert dump["charged_bytes"] == 128 * 1024
+
+    # 下载：完整逻辑大小 8MiB，且字节与源文件逐位一致（空洞为 0）
+    dl = c.get(f"/api/dumps/{uid}/download")
+    assert dl.status_code == 200
+    assert dl.headers["X-Content-Size"] == str(size)
+    assert len(dl.data) == size
+    assert dl.data == data
+    assert dl.headers["X-SHA256"] == sha
+    # 归档载荷本身保持空洞（不因下载而物化）
+    path = storage.archive_path("pay-gateway", "sparse-tail", uid)
+    assert path.stat().st_size == size
+
+    # 取走：按 charged_bytes 释放（128KiB）
+    pk = c.post(f"/api/dumps/{uid}/pickup")
+    assert pk.status_code == 200
+    assert storage.quota()["stored_bytes"] == 0
+
+
+def test_sparse_data_segments_over_quota_rejected_mid_receive(tmp_path):
+    """数据段总长超过额度：开传可以（逻辑大小不预检），但接收途中某数据段被 413 退回。"""
+    settings = Settings(
+        data_dir=tmp_path / "sparse-quota-data",
+        quota_bytes=100_000,
+        reaper_enabled=False,
+        seed_samples=False,
+    )
+    app = create_app(settings)
+    c = app.test_client()
+    storage = app.extensions["storage"]
+
+    size = 2 * 1024 * 1024
+    data = sparse_blob(size, [(0, size)], seed=72)  # 全是数据段，无空洞
+    r = sparse_init(c, "auth-core", "sparse-over", data)
+    assert r.status_code == 201, r.get_data(as_text=True)
+    uid = r.get_json()["upload_id"]
+
+    sent = []
+    for seq in range(4):
+        part = data[seq * SPARSE_CS : (seq + 1) * SPARSE_CS]
+        rr = c.post(
+            f"/api/uploads/{uid}/chunks/{seq}",
+            data=part, content_type="application/octet-stream",
+        )
+        sent.append(rr.status_code)
+        if rr.status_code != 200:
+            break
+    # 100000 额度：1 段=65536 接受，2 段=131072 退回
+    assert sent[0] == 200
+    assert sent[1] == 413
+    err = rr.get_json()
+    assert err["error"] == "quota_exceeded" and err["details"]["stage"] == "chunk"
+    st = c.get(f"/api/uploads/{uid}").get_json()
+    assert st["received_bytes"] == SPARSE_CS
+    assert st["status"] == "active"  # 途中退回保留进度，可暂停后继续
+
+    # 暂停 → 沿原会话继续（重试被退段仍超额；这里验证暂停与续传接口）
+    pr = c.post(f"/api/uploads/{uid}/pause")
+    assert pr.get_json()["status"] == "paused"
+    rr2 = c.post(f"/api/uploads/{uid}/resume")
+    assert rr2.get_json()["status"] == "active"
+    assert c.get(f"/api/uploads/{uid}").get_json()["next_seq"] == 1
+
+    # 断开归还额度
+    ab = c.post(f"/api/uploads/{uid}/abort")
+    assert ab.status_code == 200
+    assert storage.quota()["reserved_bytes"] == 0
+
+
+def test_sparse_hole_and_data_cannot_be_swapped(env: Env):
+    """空洞与数据段不能互换：已报空洞不能改发数据；已收数据不能改判空洞。"""
+    data = sparse_blob(4 * SPARSE_CS, [(SPARSE_CS, 2 * SPARSE_CS)], seed=73)
+    r = sparse_init(env.client, "pay-gateway", "sparse-kinds", data, holes=[0])
+    uid = r.get_json()["upload_id"]
+    # 第 0 段已是空洞 → 发数据段被拒
+    rr = env.client.post(
+        f"/api/uploads/{uid}/chunks/0",
+        data=data[:SPARSE_CS], content_type="application/octet-stream",
+    )
+    assert rr.status_code == 409
+    assert rr.get_json()["error"] == "chunk_kind_conflict"
+    # 重报同号空洞幂等，不重复计进度/额度
+    h0 = env.client.post(f"/api/uploads/{uid}/holes/0")
+    assert h0.status_code == 200
+    st = h0.get_json()
+    assert st["received_bytes"] == 0 and st["hole_seq_count"] == 1
+    # 第 1 段发数据
+    r1 = env.client.post(
+        f"/api/uploads/{uid}/chunks/1",
+        data=data[SPARSE_CS : 2 * SPARSE_CS], content_type="application/octet-stream",
+    )
+    assert r1.status_code == 200
+    # 已收数据的第 1 段不能改判空洞
+    hbad = env.client.post(f"/api/uploads/{uid}/holes/1")
+    assert hbad.status_code == 409 and hbad.get_json()["error"] == "chunk_kind_conflict"
+    # 空洞重报不增加额度
+    assert env.storage.quota()["reserved_bytes"] == SPARSE_CS
+
+
+def test_sparse_zero_data_segment_rejected(env: Env):
+    """全零数据段必须走空洞标记，直接发零值正文会被拒。"""
+    data = sparse_blob(2 * SPARSE_CS, [(0, SPARSE_CS)], seed=74)
+    r = sparse_init(env.client, "pay-gateway", "sparse-zero", data)
+    uid = r.get_json()["upload_id"]
+    rr = env.client.post(
+        f"/api/uploads/{uid}/chunks/1",
+        data=b"\x00" * SPARSE_CS, content_type="application/octet-stream",
+    )
+    assert rr.status_code == 400
+    assert rr.get_json()["error"] == "zero_data_segment"
+    ok = env.client.post(f"/api/uploads/{uid}/holes/1")
+    assert ok.status_code == 200
+
+
+def test_sparse_size_limit_and_plain_compat(env: Env):
+    """稀疏件逻辑大小超 64MiB 被拒；普通上报不受稀疏规则影响。"""
+    r = env.client.post(
+        "/api/uploads",
+        json={"service": "pay-gateway", "build": "too-large-sparse",
+              "size": 65 * 1024 * 1024, "sha256": "a" * 64, "sparse": True},
+    )
+    assert r.status_code == 400 and r.get_json()["error"] == "sparse_size_too_large"
+
+    # 普通上报照用（能正常走完整链路），且 chunk_size 自选
+    data = blob(20_000, 75)
+    uid, comp = full_upload(env.client, "auth-core", "plain-still-works", data, 4096)
+    assert comp.get_json()["result"] == "archived"
+    assert comp.get_json()["dump"]["sparse"] is False
+
+
+def test_sparse_verify_sha_mismatch_with_holes(env: Env):
+    """空洞按零值参与 SHA-256：声明哈希不对时核验失败并释放。"""
+    size = 3 * SPARSE_CS
+    data = sparse_blob(size, [(0, SPARSE_CS)], seed=76)
+    wrong = hashlib.sha256(blob(size, 999)).hexdigest()
+    r = sparse_init(env.client, "pay-gateway", "sparse-badsha", data,
+                    holes=[1, 2], sha=wrong)
+    uid = r.get_json()["upload_id"]
+    for seq in range(3):
+        if seq == 0:
+            rr = env.client.post(
+                f"/api/uploads/{uid}/chunks/0",
+                data=data[:SPARSE_CS], content_type="application/octet-stream",
+            )
+            assert rr.status_code == 200
+    comp = env.client.post(f"/api/uploads/{uid}/complete")
+    assert comp.status_code == 422
+    assert comp.get_json()["error"] == "verify_failed"
+    assert env.storage.quota()["reserved_bytes"] == 0
+    assert not env.storage.upload_dir(uid).exists()
+
+
+def test_sparse_duplicate_and_pickup_release(env: Env):
+    """稀疏件同组判重与取走同样按占额归还。"""
+    size = SPARSE_CS
+    data = sparse_blob(size, [], seed=77)  # 全空洞
+    r1 = sparse_init(env.client, "pay-gateway", "sparse-dup", data, holes=[0])
+    uid1 = r1.get_json()["upload_id"]
+    assert env.client.post(f"/api/uploads/{uid1}/complete").get_json()["result"] == "archived"
+    q = env.storage.quota()
+    assert q["stored_bytes"] == 0  # 全空洞：数据段 0 字节，逻辑大小不计占用
+
+    data2 = sparse_blob(size, [], seed=78)
+    r2 = sparse_init(env.client, "pay-gateway", "sparse-dup", data2, holes=[0])
+    uid2 = r2.get_json()["upload_id"]
+    comp = env.client.post(f"/api/uploads/{uid2}/complete")
+    assert comp.status_code == 200 and comp.get_json()["result"] == "duplicate"
+    assert env.storage.quota()["reserved_bytes"] == 0
+    assert env.client.get(f"/api/dumps/{uid1}/download").status_code == 200
+    assert env.client.get(f"/api/dumps/{uid2}/download").status_code == 409
+

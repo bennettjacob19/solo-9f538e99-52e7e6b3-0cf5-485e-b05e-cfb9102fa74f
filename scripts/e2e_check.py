@@ -133,6 +133,42 @@ def complete(base: str, uid: str) -> tuple[int, Any]:
     return request(base, "POST", f"/api/uploads/{uid}/complete")
 
 
+SPARSE_CS = 65_536  # 稀疏上报固定 64 KiB 分段
+
+
+def sparse_blob(size: int, data_ranges: list[tuple[int, int]], seed: int) -> bytes:
+    buf = bytearray(size)
+    rng = random.Random(seed)
+    for start, end in data_ranges:
+        n = min(end, size) - start
+        if n > 0:
+            buf[start : start + n] = rng.randbytes(n)
+    return bytes(buf)
+
+
+def sparse_init(base: str, service: str, build: str, logical_size: int, sha: str,
+                holes: list[int] | None = None) -> str:
+    body: dict[str, Any] = {
+        "service": service, "build": build, "size": logical_size,
+        "sha256": sha, "sparse": True, "reporter": "e2e",
+        "note": "稀疏上报 e2e",
+    }
+    if holes is not None:
+        body["hole_seqs"] = holes
+    status, _, payload = request(base, "POST", "/api/uploads", json_body=body)
+    if status != 201:
+        raise RuntimeError(f"sparse init 失败 {status}: {payload}")
+    return payload["upload_id"]
+
+
+def put_hole(base: str, uid: str, seq: int) -> tuple[int, Any]:
+    return request(base, "POST", f"/api/uploads/{uid}/holes/{seq}")
+
+
+def put_chunk(base: str, uid: str, seq: int, part: bytes) -> tuple[int, Any]:
+    return request(base, "POST", f"/api/uploads/{uid}/chunks/{seq}", raw=part)
+
+
 def get_quota(base: str) -> dict[str, Any]:
     status, _, q = request(base, "GET", "/api/quota")
     assert status == 200, q
@@ -360,6 +396,137 @@ def mode_quota(base: str) -> int:
     return checks.summary()
 
 
+def mode_sparse(base: str) -> int:
+    """稀疏上报：逻辑大小远超额度 + 末尾空洞；空洞标记、占额、核验与下载一致。"""
+    checks = Checks("稀疏上报：末尾空洞 + 逻辑大小超额度 + 空洞/数据不可互换")
+    q0 = get_quota(base)
+    limit = q0["limit_bytes"]
+    ts = int(time.time())
+    service, build = "pay-gateway", f"e2e-sparse-{ts}"
+
+    # 逻辑 4 MiB（64 段 64KiB），只在头 n 段有数据，其余（含末段）全为空洞。
+    # n 按当前可用额度自适应，保证“逻辑大小超额度但数据段放得下”。
+    size = 4 * 1024 * 1024
+    avail = max(0, limit - q0["used_bytes"])
+    n_data = max(1, min(4, int(avail) // SPARSE_CS))
+    if n_data * SPARSE_CS > avail:
+        checks.expect(False, "当前可用额度不足一个 64KiB 数据段，无法执行稀疏演练",
+                      f"available={avail}")
+        return checks.summary()
+    data = sparse_blob(size, [(0, n_data * SPARSE_CS)], seed=9001)
+    sha = hashlib.sha256(data).hexdigest()
+    assert len(data) == size
+    stored_before = q0["stored_bytes"]
+
+    uid = sparse_init(base, service, build, size, sha)
+    status, _, st0 = request(base, "GET", f"/api/uploads/{uid}")
+    checks.expect(status == 200 and st0["sparse"] and st0["chunk_size"] == SPARSE_CS,
+                  "稀疏会话建立：固定 64KiB 分段", f"chunk_size={st0.get('chunk_size')}")
+    checks.expect(st0["chunk_count"] == size // SPARSE_CS,
+                  "逻辑 4MiB 切成 64 段", f"count={st0.get('chunk_count')}")
+    checks.expect(size > limit,
+                  "稀疏件逻辑大小超过额度上限", f"size={size}, limit={limit}")
+
+    # 随传随报：n_data 个数据段 + 其余空洞
+    for seq in range(n_data):
+        status, _, body = put_chunk(base, uid, seq, data[seq * SPARSE_CS : (seq + 1) * SPARSE_CS])
+        if status != 200:
+            raise RuntimeError(f"chunk {seq} 失败 {status}: {body}")
+    for seq in range(n_data, 64):
+        status, _, body = put_hole(base, uid, seq)
+        if status != 200:
+            raise RuntimeError(f"hole {seq} 失败 {status}: {body}")
+
+    st = request(base, "GET", f"/api/uploads/{uid}")[2]
+    q = get_quota(base)
+    checks.expect(st["received_bytes"] == n_data * SPARSE_CS,
+                  "进度按逻辑覆盖推进，正文只收数据段",
+                  f"received={st['received_bytes']}, data_seqs={n_data}")
+    checks.expect(st["hole_seq_count"] == 64 - n_data and
+                  st["hole_bytes"] == size - n_data * SPARSE_CS,
+                  "其余段登记为空洞", f"holes={st['hole_seq_count']}")
+    checks.expect(q["reserved_bytes"] == n_data * SPARSE_CS,
+                  "预留额度只计数据段，逻辑 4MiB 不占额",
+                  f"reserved={q['reserved_bytes']}, limit={limit}")
+
+    # 空洞与数据不可互换
+    status, _, body = put_chunk(base, uid, n_data, data[n_data * SPARSE_CS : (n_data + 1) * SPARSE_CS])
+    checks.expect(status == 409 and body.get("error") == "chunk_kind_conflict",
+                  "已报空洞的段不能改发数据段（409）", f"status={status}")
+    status, _, body = put_hole(base, uid, 0)
+    checks.expect(status == 409 and body.get("error") == "chunk_kind_conflict",
+                  "已收数据的段不能改判空洞（409）", f"status={status}")
+    # 同号重报空洞幂等、不重复计额度
+    put_hole(base, uid, n_data + 1)
+    q_again = get_quota(base)
+    checks.expect(q_again["reserved_bytes"] == q["reserved_bytes"],
+                  "同号空洞重报不重复计额度", f"reserved={q_again['reserved_bytes']}")
+
+    status, _, comp = complete(base, uid)
+    checks.expect(status == 200 and comp["result"] == "archived",
+                  "末尾空洞的稀疏转储核验入档（空洞按零值算 SHA-256）",
+                  f"status={status}, result={comp.get('result')}")
+    dump = comp.get("dump") or {}
+    checks.expect(dump.get("size") == size and dump.get("charged_bytes") == n_data * SPARSE_CS,
+                  "归档逻辑大小 4MiB、占用按数据段", f"dump={dump}")
+    q = get_quota(base)
+    checks.expect(q["stored_bytes"] - stored_before == n_data * SPARSE_CS,
+                  "入档后实存只按数据段计", f"stored={q['stored_bytes']} (before={stored_before})")
+
+    status, raw = raw_download(base, uid)
+    checks.expect(status == 200 and len(raw) == size and raw == data,
+                  "下载取得完整逻辑字节且与源文件逐位一致（空洞为 0）",
+                  f"status={status}, bytes={len(raw) if raw else 0}")
+
+    # 取走按占额归还
+    status, _, pk = request(base, "POST", f"/api/dumps/{uid}/pickup")
+    checks.expect(status == 200 and get_quota(base)["stored_bytes"] == stored_before,
+                  "取走后按数据段占额归还", f"status={status}")
+
+    # 数据段放不下：全数据段稀疏件可开传（逻辑大小不参与准入），
+    # 但数据段受逐段额度约束，应在途中被退回；退回保留已收进度，可暂停后续传。
+    service2, build2 = "auth-core", f"e2e-sparse-over-{ts}"
+    big = sparse_blob(2 * 1024 * 1024, [(0, 2 * 1024 * 1024)], seed=9002)
+    uid2 = sparse_init(base, service2, build2, len(big), hashlib.sha256(big).hexdigest())
+    st2 = request(base, "GET", f"/api/uploads/{uid2}")[2]
+    checks.expect(st2["chunk_size"] == SPARSE_CS,
+                  "全数据段稀疏件也可开传（逻辑大小不参与准入）", f"chunk_size={st2['chunk_size']}")
+    accepted = 0
+    bounced = None
+    for seq in range(4):
+        status, _, body = put_chunk(base, uid2, seq, big[seq * SPARSE_CS : (seq + 1) * SPARSE_CS])
+        if status == 200:
+            accepted += 1
+        else:
+            bounced = (status, body, seq)
+            break
+    if bounced is not None:
+        checks.expect(bounced[0] == 413 and bounced[1].get("error") == "quota_exceeded"
+                      and bounced[1]["details"].get("stage") == "chunk",
+                      "数据段总长放不下时在接收途中被退回（413）",
+                      f"seq={bounced[2]}, status={bounced[0]}")
+    else:
+        checks.expect(False, "全数据段稀疏件未被额度挡住（额度可能过大，无法演练途中退回）",
+                      f"accepted={accepted}")
+    st2b = request(base, "GET", f"/api/uploads/{uid2}")[2]
+    checks.expect(st2b["received_bytes"] == accepted * SPARSE_CS and st2b["status"] == "active",
+                  "途中退回保留已收数据段进度", f"received={st2b['received_bytes']}")
+    # 暂停 → 沿原会话继续（next_seq 从被退段开始）
+    pr = request(base, "POST", f"/api/uploads/{uid2}/pause")[2]
+    checks.expect(pr["status"] == "paused", "稀疏会话可暂停", f"status={pr.get('status')}")
+    rr = request(base, "POST", f"/api/uploads/{uid2}/resume")[2]
+    checks.expect(rr["status"] == "active" and rr["next_seq"] == accepted,
+                  "继续后沿原会话从首个缺失段续传", f"next_seq={rr.get('next_seq')}")
+    request(base, "POST", f"/api/uploads/{uid2}/abort", json_body={"reason": "e2e_sparse_cleanup"})
+    st2c = request(base, "GET", f"/api/uploads/{uid2}")[2]
+    checks.expect(st2c["status"] == "aborted",
+                  "断开未完成稀疏会话并归还其暂存", f"status={st2c.get('status')}")
+    q = get_quota(base)
+    checks.expect(q["reserved_bytes"] == 0, "断开后该服务预留归零",
+                  f"reserved={q['reserved_bytes']}")
+    return checks.summary()
+
+
 def mode_seedcheck(base: str) -> int:
     checks = Checks("内置样例播种校验")
     expected = [("pay-gateway", "v2.1.0-rc3"), ("auth-core", "v1.8.2")]
@@ -379,7 +546,7 @@ def mode_seedcheck(base: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="归档服务 HTTP 演练")
-    parser.add_argument("mode", choices=["wait", "core", "quota", "seedcheck", "all"])
+    parser.add_argument("mode", choices=["wait", "core", "quota", "sparse", "seedcheck", "all"])
     parser.add_argument("--base", default="http://127.0.0.1:8000")
     parser.add_argument("--timeout", type=float, default=40.0)
     args = parser.parse_args()
@@ -390,10 +557,13 @@ def main() -> int:
         return mode_core(args.base)
     if args.mode == "quota":
         return mode_quota(args.base)
+    if args.mode == "sparse":
+        return mode_sparse(args.base)
     if args.mode == "seedcheck":
         return mode_seedcheck(args.base)
     rc = 0
     rc |= mode_core(args.base)
+    rc |= mode_sparse(args.base)
     rc |= mode_seedcheck(args.base)
     return rc
 

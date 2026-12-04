@@ -18,6 +18,9 @@ services:
       UPLOAD_STALE_SECONDS: "300"
       REAPER_INTERVAL_SECONDS: "20"
       SEED_SAMPLES: "${SEED_SAMPLES:-1}"
+      # 稀疏上报：单份逻辑大小上限 64 MiB，分段固定 64 KiB（末段按实长）
+      SPARSE_MAX_LOGICAL_BYTES: "67108864"
+      SPARSE_CHUNK_BYTES: "65536"
     volumes:
       - archive-data:/data
     healthcheck:

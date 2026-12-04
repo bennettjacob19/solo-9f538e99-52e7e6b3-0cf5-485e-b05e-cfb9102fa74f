@@ -80,11 +80,12 @@ CREATE TABLE IF NOT EXISTS uploads (
     id              TEXT PRIMARY KEY,
     service         TEXT NOT NULL,
     build           TEXT NOT NULL,
-    size            INTEGER NOT NULL,
+    size            INTEGER NOT NULL,          -- 逻辑总长度（稀疏件为声明逻辑大小）
     sha256          TEXT NOT NULL,
     chunk_size      INTEGER NOT NULL,
     chunk_count     INTEGER NOT NULL,
-    received_bytes  INTEGER NOT NULL DEFAULT 0,
+    received_bytes  INTEGER NOT NULL DEFAULT 0, -- 实际上传的正文字节（空洞为 0）
+    sparse          INTEGER NOT NULL DEFAULT 0,
     status          TEXT NOT NULL,
     error           TEXT,
     reporter        TEXT,
@@ -97,6 +98,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     upload_id   TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
     seq         INTEGER NOT NULL,
     bytes       INTEGER NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'data',   -- data | hole
     PRIMARY KEY (upload_id, seq)
 );
 CREATE TABLE IF NOT EXISTS groups (
@@ -110,7 +112,9 @@ CREATE TABLE IF NOT EXISTS dumps (
     id            TEXT PRIMARY KEY,
     service       TEXT NOT NULL,
     build         TEXT NOT NULL,
-    size          INTEGER NOT NULL,
+    size          INTEGER NOT NULL,              -- 逻辑大小
+    charged_bytes INTEGER,                       -- 额度占用（稀疏件为数据段字节；旧记录为 NULL 时按 size 计）
+    sparse        INTEGER NOT NULL DEFAULT 0,
     sha256        TEXT NOT NULL,
     state         TEXT NOT NULL,              -- archived | duplicate | picked
     reporter      TEXT,
@@ -146,7 +150,30 @@ class Storage:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate_legacy()
         self.reconcile_files()
+
+    def _migrate_legacy(self) -> None:
+        """兼容旧数据卷：为既有库补上稀疏相关列，旧普通上报与旧归档照常可用。"""
+        self._ensure_column("uploads", "sparse", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("chunks", "kind", "TEXT NOT NULL DEFAULT 'data'")
+        self._ensure_column("dumps", "sparse", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("dumps", "charged_bytes", "INTEGER")
+
+    def _ensure_column(self, table: str, column: str, decl: str) -> None:
+        try:
+            cols = {
+                r["name"]
+                for r in self.db.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+        except sqlite3.Error:
+            return
+        if column not in cols:
+            try:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            except sqlite3.Error:
+                # 已经被另一进程/旧版本加上，忽略
+                pass
 
     # ------------------------------------------------------------------ paths
     def upload_dir(self, uid: str) -> Path:
@@ -164,7 +191,12 @@ class Storage:
     # ------------------------------------------------------------------ quota
     def _quota_locked(self) -> dict[str, Any]:
         limit = self.s.quota_bytes
+        # 稀疏件按已收数据段长度计占用（忽略磁盘块对齐）；旧记录无 charged_bytes 时按 size 计
         stored = self.db.execute(
+            "SELECT COALESCE(SUM(COALESCE(charged_bytes, size)), 0) "
+            "FROM dumps WHERE state='archived'"
+        ).fetchone()[0]
+        stored_logical = self.db.execute(
             "SELECT COALESCE(SUM(size), 0) FROM dumps WHERE state='archived'"
         ).fetchone()[0]
         reserved = self.db.execute(
@@ -180,12 +212,14 @@ class Storage:
         return {
             "limit_bytes": int(limit),
             "stored_bytes": int(stored),
+            "stored_logical_bytes": int(stored_logical),
             "reserved_bytes": int(reserved),
             "used_bytes": used,
             "available_bytes": max(0, int(limit) - used),
             "declared_inflight_bytes": int(declared),
             "limit_human": human_bytes(int(limit)),
             "stored_human": human_bytes(int(stored)),
+            "stored_logical_human": human_bytes(int(stored_logical)),
             "reserved_human": human_bytes(int(reserved)),
             "available_human": human_bytes(max(0, int(limit) - used)),
         }
@@ -212,6 +246,11 @@ class Storage:
             "size_human": human_bytes(row["size"]),
             "sha256": row["sha256"],
             "state": row["state"],
+            "sparse": bool(row["sparse"]),
+            "charged_bytes": int(row["charged_bytes"]) if row["charged_bytes"] is not None else int(row["size"]),
+            "charged_human": human_bytes(
+                int(row["charged_bytes"]) if row["charged_bytes"] is not None else int(row["size"])
+            ),
             "reporter": row["reporter"],
             "note": row["note"],
             "created_at": row["created_at"],
@@ -228,15 +267,19 @@ class Storage:
             row = self._get_upload_row(uid)
             if row is None:
                 raise ApiError(404, "upload_not_found", f"上传会话不存在: {uid}")
-            seqs = [
-                r["seq"]
-                for r in self.db.execute(
-                    "SELECT seq FROM chunks WHERE upload_id=? ORDER BY seq", (uid,)
-                )
-            ]
+            chunk_rows = self.db.execute(
+                "SELECT seq, bytes, kind FROM chunks WHERE upload_id=? ORDER BY seq", (uid,)
+            ).fetchall()
+            seqs = [r["seq"] for r in chunk_rows]
+            hole_rows = [r for r in chunk_rows if r["kind"] == "hole"]
+            hole_seqs = [r["seq"] for r in hole_rows]
+            hole_bytes = sum(int(r["bytes"]) for r in hole_rows)
             chunk_count = row["chunk_count"]
             received_set = set(seqs)
             missing = [s for s in range(chunk_count) if s not in received_set]
+            sparse = bool(row["sparse"])
+            received = int(row["received_bytes"])
+            covered = received + hole_bytes
             return {
                 "upload_id": uid,
                 "service": row["service"],
@@ -247,12 +290,19 @@ class Storage:
                 "sha256": row["sha256"],
                 "chunk_size": row["chunk_size"],
                 "chunk_count": chunk_count,
-                "received_bytes": row["received_bytes"],
+                "received_bytes": received,
+                "covered_bytes": covered,
+                "covered_human": human_bytes(covered),
+                "data_seq_count": len(seqs) - len(hole_seqs),
                 "received_seq_count": len(seqs),
+                "hole_seq_count": len(hole_seqs),
+                "hole_bytes": hole_bytes,
+                "hole_seqs": hole_seqs,
                 "next_seq": missing[0] if missing else chunk_count,
                 "received_seqs": seqs,
                 "missing_seqs": missing,
                 "status": row["status"],
+                "sparse": sparse,
                 "error": row["error"],
                 "reporter": row["reporter"],
                 "created_at": row["created_at"],
@@ -270,6 +320,8 @@ class Storage:
         chunk_size: Any = None,
         reporter: str | None = None,
         note: str | None = None,
+        sparse: Any = False,
+        hole_seqs: Any = None,
     ) -> dict[str, Any]:
         service = validate_slug(service, "service")
         build = validate_slug(build, "build")
@@ -277,26 +329,64 @@ class Storage:
             raise ApiError(400, "bad_size", "size 必须是正整数（先报总长度）")
         if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise ApiError(400, "bad_sha256", "sha256 必须是 64 位小写十六进制")
-        if chunk_size is None:
-            chunk_size = self.s.default_chunk_size
-        if not isinstance(chunk_size, int) or isinstance(chunk_size, bool):
-            raise ApiError(400, "bad_chunk_size", "chunk_size 必须是正整数")
-        if chunk_size < 1 or chunk_size > self.s.max_chunk_bytes:
-            raise ApiError(
-                400,
-                "chunk_size_out_of_range",
-                f"chunk_size 需在 1..{self.s.max_chunk_bytes} 之间",
-            )
+
+        sparse = bool(sparse)
+        if sparse:
+            # 稀疏件固定 64 KiB 分段；单份逻辑大小不得超过配置上限（默认 64 MiB）
+            if size > self.s.sparse_max_bytes:
+                raise ApiError(
+                    400,
+                    "sparse_size_too_large",
+                    f"稀疏上报的逻辑大小 {size} 超过上限 {self.s.sparse_max_bytes}",
+                    payload={"details": {"size": size, "limit_bytes": self.s.sparse_max_bytes}},
+                )
+            chunk_size = self.s.sparse_chunk_size
+        else:
+            if chunk_size is None:
+                chunk_size = self.s.default_chunk_size
+            if not isinstance(chunk_size, int) or isinstance(chunk_size, bool):
+                raise ApiError(400, "bad_chunk_size", "chunk_size 必须是正整数")
+            if chunk_size < 1 or chunk_size > self.s.max_chunk_bytes:
+                raise ApiError(
+                    400,
+                    "chunk_size_out_of_range",
+                    f"chunk_size 需在 1..{self.s.max_chunk_bytes} 之间",
+                )
 
         uid = uuid.uuid4().hex
         chunk_count = (size + chunk_size - 1) // chunk_size
         now = time.time()
+
+        # 开传时可选择“批量申报空洞段”（也可以之后随传随报）
+        declared_holes: set[int] = set()
+        if hole_seqs is not None:
+            if not isinstance(hole_seqs, (list, tuple)):
+                raise ApiError(400, "bad_hole_seqs", "hole_seqs 必须是整数数组")
+            if not sparse:
+                raise ApiError(
+                    400, "hole_requires_sparse", "只有稀疏上报可以在开传时申报空洞段"
+                )
+            for s in hole_seqs:
+                if not isinstance(s, int) or isinstance(s, bool):
+                    raise ApiError(400, "bad_hole_seqs", "hole_seqs 必须全部是整数")
+                if s < 0 or s >= chunk_count:
+                    raise ApiError(
+                        400,
+                        "bad_seq",
+                        f"空洞段序号越界：seq={s}，合法范围 0..{chunk_count - 1}",
+                    )
+                declared_holes.add(s)
+
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 q = self._quota_locked()
-                # 开传准入：当前实存 + 在途预留 + 本份声明全长
-                if q["stored_bytes"] + q["reserved_bytes"] + size > self.s.quota_bytes:
+                # 普通件：按声明总长度预检；稀疏件：逻辑大小不是占用，按数据段逐段复核，
+                # 因此“逻辑大小超额度但数据段放得下”仍允许开传。
+                if (
+                    not sparse
+                    and q["stored_bytes"] + q["reserved_bytes"] + size > self.s.quota_bytes
+                ):
                     self.db.execute("ROLLBACK")
                     raise ApiError(
                         413,
@@ -316,14 +406,21 @@ class Storage:
                     """
                     INSERT INTO uploads (
                         id, service, build, size, sha256, chunk_size, chunk_count,
-                        received_bytes, status, reporter, note, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?, ?)
+                        received_bytes, sparse, status, reporter, note, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'active', ?, ?, ?, ?)
                     """,
                     (
                         uid, service, build, size, sha256, chunk_size, chunk_count,
-                        reporter, note, now, now,
+                        1 if sparse else 0, reporter, note, now, now,
                     ),
                 )
+                for seq in sorted(declared_holes):
+                    expected = min(chunk_size, size - seq * chunk_size)
+                    self.db.execute(
+                        "INSERT INTO chunks (upload_id, seq, bytes, kind) "
+                        "VALUES (?, ?, ?, 'hole')",
+                        (uid, seq, expected),
+                    )
                 self.db.execute("COMMIT")
             except ApiError:
                 raise
@@ -335,6 +432,7 @@ class Storage:
                 raise
         (self.upload_dir(uid) / "parts").mkdir(parents=True, exist_ok=True)
         return self.upload_status(uid)
+
 
     # ------------------------------------------------------------------ chunk
     def put_chunk(self, uid: str, seq: Any, data: bytes) -> dict[str, Any]:
@@ -365,6 +463,7 @@ class Storage:
                     f"会话已结束（status={row['status']}），不能继续发送分段",
                     payload={"status": row["status"]},
                 )
+            sparse = bool(row["sparse"])
             chunk_count = row["chunk_count"]
             chunk_size = row["chunk_size"]
             size = row["size"]
@@ -384,8 +483,23 @@ class Storage:
                 )
 
             existing = self.db.execute(
-                "SELECT bytes FROM chunks WHERE upload_id=? AND seq=?", (uid, seq)
+                "SELECT bytes, kind FROM chunks WHERE upload_id=? AND seq=?", (uid, seq)
             ).fetchone()
+            if existing is not None and existing["kind"] != "data":
+                raise ApiError(
+                    409,
+                    "chunk_kind_conflict",
+                    f"第 {seq} 段已申报为空洞段，不能改发数据段（空洞与数据段不可互换）",
+                    payload={"details": {"seq": seq, "existing_kind": existing["kind"]}},
+                )
+            if sparse and data == b"\x00" * n:
+                raise ApiError(
+                    400,
+                    "zero_data_segment",
+                    f"第 {seq} 段全为零值：稀疏上报请用空洞标记，不要发送零值数据段",
+                    payload={"details": {"seq": seq, "hint": f"/api/uploads/{uid}/holes/{seq}"}},
+                )
+
             if existing is not None:
                 # 幂等重传：同序号同长度直接视为成功（断点续传/网络重试）
                 if existing["bytes"] == n:
@@ -404,7 +518,7 @@ class Storage:
             tmp_path: Path | None = None
             try:
                 q = self._quota_locked()
-                # 接收途中逐段复核：实存 + 全部在途预留（含本会话已收段）+ 新段
+                # 接收途中逐段复核：普通件按分段长度；稀疏件同样只按数据段长度计（空洞 0）
                 if q["stored_bytes"] + q["reserved_bytes"] + n > self.s.quota_bytes:
                     self.db.execute("ROLLBACK")
                     raise ApiError(
@@ -420,12 +534,14 @@ class Storage:
                                 "used_before_chunk": q["used_bytes"],
                                 "required_after_chunk": q["used_bytes"] + n,
                                 "limit_bytes": self.s.quota_bytes,
+                                "sparse": sparse,
                             },
                         },
                     )
                 tmp_path = self._write_part(uid, seq, data, atomic_tmp=True)
                 self.db.execute(
-                    "INSERT INTO chunks (upload_id, seq, bytes) VALUES (?, ?, ?)",
+                    "INSERT INTO chunks (upload_id, seq, bytes, kind) "
+                    "VALUES (?, ?, ?, 'data')",
                     (uid, seq, n),
                 )
                 self.db.execute(
@@ -453,6 +569,76 @@ class Storage:
                     tmp_path.unlink(missing_ok=True)
                 raise
         return self.upload_status(uid)
+
+    # ------------------------------------------------------------------- hole
+    def put_hole(self, uid: str, seq: Any) -> dict[str, Any]:
+        """稀疏上报：申报第 seq 段为空洞（全零段只传该标记，0 字节正文）。
+
+        可以是开传时批量申报，也可以随传随报；同号重报幂等，不计额度、不重复计进度。
+        已收数据段不能改判为空洞，反之亦然。
+        """
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise ApiError(400, "bad_seq", "分段序号必须是整数")
+        with self._lock:
+            row = self._get_upload_row(uid)
+            if row is None:
+                raise ApiError(404, "upload_not_found", f"上传会话不存在: {uid}")
+            if row["status"] in TERMINAL_STATUSES:
+                raise ApiError(
+                    409,
+                    "upload_finished",
+                    f"会话已结束（status={row['status']}），不能再申报空洞",
+                    payload={"status": row["status"]},
+                )
+            if not row["sparse"]:
+                raise ApiError(
+                    400,
+                    "hole_requires_sparse",
+                    "普通上报不支持空洞标记；请以 sparse=true 开传",
+                )
+            chunk_count = row["chunk_count"]
+            if seq < 0 or seq >= chunk_count:
+                raise ApiError(
+                    400,
+                    "bad_seq",
+                    f"空洞段序号越界：seq={seq}，合法范围 0..{chunk_count - 1}",
+                )
+            expected_len = min(row["chunk_size"], row["size"] - seq * row["chunk_size"])
+            existing = self.db.execute(
+                "SELECT bytes, kind FROM chunks WHERE upload_id=? AND seq=?", (uid, seq)
+            ).fetchone()
+            if existing is not None:
+                if existing["kind"] != "hole":
+                    raise ApiError(
+                        409,
+                        "chunk_kind_conflict",
+                        f"第 {seq} 段已收到数据段，不能改判为空洞（空洞与数据段不可互换）",
+                        payload={"details": {"seq": seq, "existing_kind": existing["kind"]}},
+                    )
+                return self.upload_status(uid)  # 同号重报：幂等
+
+            now = time.time()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute(
+                    "INSERT INTO chunks (upload_id, seq, bytes, kind) "
+                    "VALUES (?, ?, ?, 'hole')",
+                    (uid, seq, expected_len),
+                )
+                self.db.execute(
+                    "UPDATE uploads SET updated_at=?, last_chunk_at=?, status='active' "
+                    "WHERE id=?",
+                    (now, now, uid),
+                )
+                self.db.execute("COMMIT")
+            except Exception:
+                try:
+                    self.db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return self.upload_status(uid)
+
 
     def _write_part(
         self, uid: str, seq: int, data: bytes, atomic_tmp: bool = False
@@ -564,11 +750,14 @@ class Storage:
             size = row["size"]
             expected_sha = row["sha256"]
             chunk_count = row["chunk_count"]
+            chunk_size = row["chunk_size"]
+            sparse = bool(row["sparse"])
+            declared_bytes = int(row["received_bytes"])
 
             chunk_rows = self.db.execute(
-                "SELECT seq, bytes FROM chunks WHERE upload_id=? ORDER BY seq", (uid,)
+                "SELECT seq, bytes, kind FROM chunks WHERE upload_id=? ORDER BY seq", (uid,)
             ).fetchall()
-            have = {r["seq"]: r["bytes"] for r in chunk_rows}
+            have = {r["seq"]: r for r in chunk_rows}
             missing = [s for s in range(chunk_count) if s not in have]
             if missing:
                 raise ApiError(
@@ -583,9 +772,22 @@ class Storage:
             assembled = self.assembled_path(uid)
             digest = hashlib.sha256()
             total = 0
+            zero_block = b"\x00" * min(chunk_size, 1 << 20)
             try:
                 with open(assembled, "wb") as out:
                     for seq in range(chunk_count):
+                        entry = have[seq]
+                        seg_len = min(chunk_size, size - seq * chunk_size)
+                        if entry["kind"] == "hole":
+                            # 空洞按零值写入摘要；落盘时用 seek 保留真正的稀疏空洞
+                            remaining = seg_len
+                            while remaining > 0:
+                                take = min(len(zero_block), remaining)
+                                digest.update(zero_block[:take])
+                                remaining -= take
+                            out.seek(seg_len, os.SEEK_CUR)
+                            total += seg_len
+                            continue
                         part = self.part_path(uid, seq)
                         if not part.exists():
                             raise ApiError(
@@ -603,10 +805,13 @@ class Storage:
                                 digest.update(block)
                                 out.write(block)
                                 total += len(block)
+                    # 末尾空洞不会因 seek 自动扩展文件长度，显式截断到声明逻辑大小
+                    out.truncate(size)
             except ApiError:
                 raise
             except OSError as exc:
                 raise ApiError(500, "assemble_failed", f"拼装分段失败: {exc}") from exc
+
 
             actual_sha = digest.hexdigest()
             if total != size or actual_sha != expected_sha:
@@ -635,6 +840,8 @@ class Storage:
             build = row["build"]
             now = time.time()
             final_path = self.archive_path(service, build, uid)
+            # 稀疏件按已收数据段长度计占用（忽略磁盘块对齐）；普通件按全长
+            charged = declared_bytes if sparse else size
 
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -660,13 +867,13 @@ class Storage:
                     self.db.execute(
                         """
                         INSERT INTO dumps (
-                            id, service, build, size, sha256, state, reporter, note,
-                            created_at, archived_at
-                        ) VALUES (?, ?, ?, ?, ?, 'archived', ?, ?, ?, ?)
+                            id, service, build, size, charged_bytes, sparse, sha256,
+                            state, reporter, note, created_at, archived_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'archived', ?, ?, ?, ?)
                         """,
                         (
-                            uid, service, build, size, actual_sha,
-                            row["reporter"], row["note"], now, now,
+                            uid, service, build, size, charged, 1 if sparse else 0,
+                            actual_sha, row["reporter"], row["note"], now, now,
                         ),
                     )
                     self.db.execute(
@@ -680,13 +887,13 @@ class Storage:
                     self.db.execute(
                         """
                         INSERT INTO dumps (
-                            id, service, build, size, sha256, state, reporter, note,
-                            created_at
-                        ) VALUES (?, ?, ?, ?, ?, 'duplicate', ?, ?, ?)
+                            id, service, build, size, charged_bytes, sparse, sha256,
+                            state, reporter, note, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'duplicate', ?, ?, ?)
                         """,
                         (
-                            uid, service, build, size, actual_sha,
-                            row["reporter"], row["note"], now,
+                            uid, service, build, size, charged, 1 if sparse else 0,
+                            actual_sha, row["reporter"], row["note"], now,
                         ),
                     )
                     self.db.execute(

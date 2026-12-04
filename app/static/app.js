@@ -8,6 +8,8 @@
 
   const SERVICES = window.__SERVICES__ || [];
   const serviceBySlug = new Map(SERVICES.map((s) => [s.slug, s]));
+  const SPARSE = window.__SPARSE__ || { maxBytes: 64 * 1024 * 1024, chunkBytes: 64 * 1024,
+    maxHuman: "64.00 MiB", chunkHuman: "64.00 KiB" };
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -124,6 +126,36 @@
     return new Blob([buf], { type: "application/octet-stream" });
   }
 
+  // 稀疏样例：只在前几段写可读头部与少量数据，其余（含末段）保持全零，
+  // 用来演练“大半零值 + 末尾空洞 + 逻辑大小超额度”的场景。
+  function makeSparseSampleBlob(service, build, size, nonce) {
+    const buf = new Uint8Array(size);
+    const header =
+      "===== CRASH DUMP ARCHIVE · SPARSE SAMPLE =====\n" +
+      `service      : ${service}\n` +
+      `build        : ${build}\n` +
+      `nonce        : ${nonce}\n` +
+      `generated_at : ${new Date().toISOString()}\n` +
+      "signal       : SIGSEGV (11)\n" +
+      "note         : most of the logical range is zero-filled (sparse)\n" +
+      "--- non-zero payload follows in the first few segments ---\n";
+    const headerBytes = new TextEncoder().encode(header);
+    buf.set(headerBytes.subarray(0, Math.min(headerBytes.length, size)), 0);
+    // 在第 1 段（64KiB 偏移之后）再注入一段确定性非零数据，保证至少 2 个数据段
+    const firstDataChunk = SPARSE.chunkBytes;
+    if (size > firstDataChunk) {
+      const len = Math.min(4096, size - firstDataChunk);
+      const data = new Uint8Array(len);
+      let seed = (nonce ^ size) >>> 0;
+      for (let i = 0; i < len; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        data[i] = (seed >>> 24) & 0xff || 1;
+      }
+      buf.set(data, firstDataChunk);
+    }
+    return new Blob([buf], { type: "application/octet-stream" });
+  }
+
   // ------------------------------------------------------------- quota/archive
   async function refreshQuota() {
     const r = await api("/api/quota");
@@ -140,6 +172,9 @@
     $("#legend-stored").textContent = q.stored_human;
     $("#legend-reserved").textContent = q.reserved_human;
     $("#legend-free").textContent = q.available_human;
+    if ($("#q-stored-logical")) {
+      $("#q-stored-logical").textContent = `${q.stored_logical_bytes.toLocaleString()} bytes 逻辑`;
+    }
     const lp = q.limit_bytes > 0 ? (q.stored_bytes + q.reserved_bytes) / q.limit_bytes * 100 : 0;
     const sp = q.limit_bytes > 0 ? q.stored_bytes / q.limit_bytes * 100 : 0;
     const rp = q.limit_bytes > 0 ? q.reserved_bytes / q.limit_bytes * 100 : 0;
@@ -174,6 +209,7 @@
           <div class="record-main">
             <div class="record-title">
               <span>${escapeHtml(c.size_human)} 转储</span>
+              ${c.sparse ? `<span class="badge badge-sparse">稀疏 · 占用 ${escapeHtml(c.charged_human)}</span>` : ""}
               <span class="badge ${c.state === "picked" ? "badge-muted" : "badge-ok"}">${c.state === "picked" ? "已取走" : "可交付"}</span>
               <span class="mono" title="${escapeHtml(c.sha256)}">SHA-256 ${escapeHtml(shortSha(c.sha256))}</span>
             </div>
@@ -181,13 +217,13 @@
               <span>编号 <span class="mono">${escapeHtml(c.id.slice(0, 12))}</span></span>
               <span>核验归档于 ${fmtTime(c.archived_at || c.created_at)}</span>
               ${c.reporter ? `<span>上报人：${escapeHtml(c.reporter)}</span>` : ""}
-              ${c.state === "picked" ? `<span class="picked-note">已于 ${fmtTime(c.picked_at)} 确认取走，载荷已删除并释放 ${escapeHtml(c.size_human)}</span>` : ""}
+              ${c.state === "picked" ? `<span class="picked-note">已于 ${fmtTime(c.picked_at)} 确认取走，载荷已删除并释放 ${escapeHtml(c.charged_human)}</span>` : ""}
             </div>
           </div>
           <div class="record-actions">
             ${c.state === "archived"
               ? `<a class="btn btn-sm btn-primary" href="${c.download_url}" download>⬇ 下载转储</a>
-                 <button type="button" class="btn btn-sm btn-success" data-action="pickup" data-did="${c.id}" data-size="${c.size}">✓ 确认取走并释放空间</button>`
+                 <button type="button" class="btn btn-sm btn-success" data-action="pickup" data-did="${c.id}" data-size="${c.charged_bytes}">✓ 确认取走并释放空间</button>`
               : `<span class="picked-note">该首份已交付取走</span>`}
           </div>
         </div>` : "";
@@ -253,6 +289,11 @@
       this.chunkCount = 0;
       this.nextSeq = 0;
       this.bytesSent = 0;
+      this.coveredBytes = 0;
+      this.holeBytes = 0;
+      this.holeCount = 0;
+      this.holeSeqs = new Set();
+      this.batchZeroSeqs = null;
       this.paused = false;
       this.aborted = false;
       this.busy = false;
@@ -272,6 +313,7 @@
     }
 
     get totalBytes() { return this.spec.blob.size; }
+    get isSparse() { return !!this.spec.sparse; }
 
     waitGate() {
       if (!this.paused) return Promise.resolve();
@@ -281,26 +323,56 @@
       if (this._gateResolve) { const r = this._gateResolve; this._gateResolve = null; r(); }
     }
 
+    // 读取第 seq 段并判定是否为全零段（稀疏模式下用空洞标记替代）
+    async readSegment(seq) {
+      const start = seq * this.chunkSize;
+      const end = Math.min(start + this.chunkSize, this.totalBytes);
+      if (!this.isSparse) {
+        return { blob: this.spec.blob.slice(start, end), zero: false };
+      }
+      const buf = await this.spec.blob.slice(start, end).arrayBuffer();
+      const u8 = new Uint8Array(buf);
+      let zero = true;
+      for (let i = 0; i < u8.length; i++) {
+        if (u8[i] !== 0) { zero = false; break; }
+      }
+      return { blob: zero ? null : new Blob([buf]), zero, bytes: u8.length };
+    }
+
     async start() {
       try {
         const sha = await sha256OfBlob(this.spec.blob);
         this.sha = sha;
         this.stage = "init";
-        this.message = `已计算 SHA-256：${shortSha(sha)}，正在向服务器报备总长度…`;
+        this.message = `已计算 SHA-256：${shortSha(sha)}，正在向服务器报备${this.isSparse ? "逻辑长度（稀疏）" : "总长度"}…`;
         this.render();
 
-        const init = await api("/api/uploads", {
-          method: "POST",
-          body: {
-            service: this.spec.service,
-            build: this.spec.build,
-            size: this.totalBytes,
-            sha256: sha,
-            chunk_size: this.spec.chunkSize,
-            reporter: this.spec.reporter || null,
-            note: this.spec.kind === "pair" ? "同组交错双发演练" : "网页上报",
-          },
-        });
+        const body = {
+          service: this.spec.service,
+          build: this.spec.build,
+          size: this.totalBytes,
+          sha256: sha,
+          reporter: this.spec.reporter || null,
+          note: this.spec.kind === "pair" ? "同组交错双发演练" : "网页上报",
+        };
+        if (this.isSparse) {
+          body.sparse = true;
+          if (this.spec.holeMode === "batch") {
+            this.message = "正在扫描全零段并批量申报空洞…";
+            this.render();
+            const zeroSeqs = [];
+            for (let seq = 0; seq < Math.ceil(this.totalBytes / this.chunkSize); seq++) {
+              const seg = await this.readSegment(seq);
+              if (seg.zero) zeroSeqs.push(seq);
+            }
+            body.hole_seqs = zeroSeqs;
+            this.batchZeroSeqs = zeroSeqs;
+          }
+        } else {
+          body.chunk_size = this.spec.chunkSize;
+        }
+
+        const init = await api("/api/uploads", { method: "POST", body });
         if (!init.ok) {
           this.handleRejection(init, "开传");
           return;
@@ -308,9 +380,16 @@
         this.uid = init.data.upload_id;
         this.chunkSize = init.data.chunk_size;
         this.chunkCount = init.data.chunk_count;
-        this.nextSeq = 0;
+        this.nextSeq = init.data.next_seq || 0;
+        this.bytesSent = init.data.received_bytes || 0;
+        this.coveredBytes = init.data.covered_bytes || 0;
+        this.holeBytes = init.data.hole_bytes || 0;
+        this.holeCount = init.data.hole_seq_count || 0;
         this.stage = "sending";
-        this.message = `会话已建立（${this.chunkCount} 段），开始分段发送`;
+        this.holeSeqs = new Set(init.data.hole_seqs || []);
+        this.message = this.isSparse
+          ? `会话已建立（${this.chunkCount} 段 × ${humanBytes(this.chunkSize)}，${this.holeSeqs.size} 个空洞），开始分段发送`
+          : `会话已建立（${this.chunkCount} 段），开始分段发送`;
         this.render();
         await this.sendLoop();
       } catch (err) {
@@ -352,10 +431,39 @@
         if (this.aborted) return;
 
         const seq = this.nextSeq;
-        const start = seq * this.chunkSize;
-        const end = Math.min(start + this.chunkSize, this.totalBytes);
-        const chunk = this.spec.blob.slice(start, end);
+        // 稀疏模式：批量申报时服务端已记空洞，跳过该段发送
+        if (this.isSparse && this.holeSeqs.has(seq)) {
+          this.nextSeq = seq + 1;
+          this.render();
+          continue;
+        }
 
+        const seg = await this.readSegment(seq);
+        if (seg.zero) {
+          this.busy = true;
+          this.message = `第 ${seq + 1}/${this.chunkCount} 段全零 → 只传空洞标记…`;
+          this.render();
+          let hr;
+          try {
+            hr = await api(`/api/uploads/${this.uid}/holes/${seq}`, { method: "POST" });
+          } catch (err) {
+            this.busy = false;
+            this.stage = "error";
+            this.errorDetail = { phase: "hole", text: err.message || "空洞申报网络异常" };
+            this.message = this.errorDetail.text;
+            this.render();
+            return;
+          }
+          this.busy = false;
+          if (!hr.ok) { this.handleRejection(hr, "申报空洞"); return; }
+          this.holeSeqs.add(seq);
+          this.applyStatus(hr.data, seq, { data: 0 });
+          if (this.spec.delayMs > 0) await sleep(this.spec.delayMs);
+          continue;
+        }
+
+        const chunk = seg.blob || this.spec.blob.slice(seq * this.chunkSize,
+          Math.min((seq + 1) * this.chunkSize, this.totalBytes));
         this.busy = true;
         this.message = `发送第 ${seq + 1}/${this.chunkCount} 段（${humanBytes(chunk.size)}）…`;
         this.render();
@@ -383,21 +491,25 @@
         }
 
         // 以服务端账本为准推进（幂等重传也安全）
-        const st = resp.data;
-        this.nextSeq = (st.received_seqs || []).length;
-        // 严格顺序发送时 received_seqs 连续；用 next_seq（首个缺失）更稳
-        this.nextSeq = st.next_seq != null ? st.next_seq : seq + 1;
-        this.bytesSent = st.received_bytes || this.bytesSent + chunk.size;
-        this.render();
+        this.applyStatus(resp.data, seq, { data: chunk.size });
 
         if (this.spec.delayMs > 0) await sleep(this.spec.delayMs);
       }
       await this.complete();
     }
 
+    applyStatus(st, seq, local) {
+      this.nextSeq = st.next_seq != null ? st.next_seq : seq + 1;
+      this.bytesSent = st.received_bytes != null
+        ? st.received_bytes : this.bytesSent + (local.data || 0);
+      this.coveredBytes = st.covered_bytes != null ? st.covered_bytes : this.coveredBytes;
+      this.holeBytes = st.hole_bytes != null ? st.hole_bytes : this.holeBytes;
+      this.holeCount = st.hole_seq_count != null ? st.hole_seq_count : this.holeCount;
+      this.render();
+    }
     async complete() {
       this.stage = "completing";
-      this.message = "全部分段到齐，服务端拼装并核验 SHA-256…";
+      this.message = "全部分段到齐，服务端拼装并核验逻辑长度与 SHA-256（空洞按零值）…";
       this.render();
       const resp = await api(`/api/uploads/${this.uid}/complete`, { method: "POST" });
       if (!resp.ok) {
@@ -421,10 +533,10 @@
       }
       this.result = resp.data;
       this.stage = resp.data.result; // archived | duplicate
-      this.bytesSent = this.totalBytes;
+      this.coveredBytes = this.totalBytes;
       this.message =
         resp.data.result === "archived"
-          ? "核验通过：成为该服务/构建的首份转储，已入档"
+          ? `核验通过：成为该服务/构建的首份转储，已${this.isSparse ? "以稀疏空洞形式" : ""}入档`
           : "核验通过：同组已有首份，本件登记为重复（载荷已释放）";
       this.render();
       toast(
@@ -473,6 +585,10 @@
       if (r.ok) {
         this.nextSeq = r.data.next_seq;
         this.bytesSent = r.data.received_bytes;
+        this.coveredBytes = r.data.covered_bytes != null ? r.data.covered_bytes : this.coveredBytes;
+        this.holeBytes = r.data.hole_bytes != null ? r.data.hole_bytes : 0;
+        this.holeCount = r.data.hole_seq_count != null ? r.data.hole_seq_count : 0;
+        this.holeSeqs = new Set(r.data.hole_seqs || []);
         if (r.data.status === "aborted") { this.stage = "aborted"; this.render(); return; }
       }
       this.paused = false;
@@ -508,7 +624,9 @@
     }
 
     render() {
-      const pct = this.totalBytes ? Math.min(100, (this.bytesSent / this.totalBytes) * 100) : 0;
+      // 逻辑进度按“已覆盖逻辑字节 / 逻辑总长”；稀疏件另示实际正文上传字节
+      const covered = this.coveredBytes != null ? this.coveredBytes : this.bytesSent;
+      const pct = this.totalBytes ? Math.min(100, (covered / this.totalBytes) * 100) : 0;
       const stageClass =
         this.stage === "archived" ? "is-done-archived"
         : this.stage === "duplicate" ? "is-done-duplicate"
@@ -518,7 +636,8 @@
       this.el.className = `ucard ${stageClass}`;
 
       const statusBadge = this.statusBadgeHtml();
-      const tags = [`<span class="badge badge-muted">${escapeHtml(this.spec.kind === "pair" ? "同组双发" : this.spec.kind === "file" ? "本地文件" : "浏览器样例")}</span>`];
+      const tags = [`<span class="badge badge-muted">${escapeHtml(this.spec.kind === "pair" ? "同组双发" : this.spec.kind === "file" ? "本地文件" : this.spec.kind === "sparse-sample" ? "稀疏样例" : "浏览器样例")}</span>`];
+      if (this.isSparse) tags.push(`<span class="badge badge-sparse">稀疏 · 空洞 ${this.holeCount || 0} 段 / ${humanBytes(this.holeBytes || 0)}</span>`);
       if (this.sha) tags.push(`<span class="badge badge-ghost" style="background:#eef2f9;color:#51607a;border-color:#e3e8f2">SHA ${escapeHtml(shortSha(this.sha))}</span>`);
       tags.push(statusBadge);
 
@@ -579,7 +698,8 @@
         </div>
         <div class="progress"><i style="width:${pct.toFixed(1)}%"></i></div>
         <div class="ucard-foot">
-          <span class="ucard-pct">${pct.toFixed(1)}% · 已发 ${humanBytes(this.bytesSent)} / ${humanBytes(this.totalBytes)}
+          <span class="ucard-pct">${pct.toFixed(1)}% · 逻辑已覆盖 ${humanBytes(covered)} / ${humanBytes(this.totalBytes)}
+            ${this.isSparse ? `· 实际正文已传 ${humanBytes(this.bytesSent || 0)}（节省 ${humanBytes(Math.max(0, (this.holeBytes || 0)))} 空洞）` : `· 已发 ${humanBytes(this.bytesSent)} / ${humanBytes(this.totalBytes)}`}
             ${this.chunkCount ? `· 第 ${Math.min(this.nextSeq + (this.stage === "sending" && this.busy ? 1 : 0), this.chunkCount)} / ${this.chunkCount} 段` : ""}
           </span>
           <div class="ucard-actions">${actions}</div>
@@ -681,11 +801,25 @@
   const sourceMode = $("#source-mode");
   const fileField = $("#file-field");
   const sampleField = $("#sample-field");
+  const sparseToggle = $("#sparse-mode");
+  const sparseHoleMode = $("#sparse-hole-mode");
   sourceMode.addEventListener("change", () => {
-    const isFile = sourceMode.value === "file";
-    fileField.hidden = !isFile;
-    sampleField.hidden = isFile;
+    const mode = sourceMode.value;
+    fileField.hidden = mode !== "file";
+    sampleField.hidden = mode === "file";
+    if (mode === "sparse-sample") sparseToggle.checked = true;
+    syncChunkControls();
   });
+  sparseToggle.addEventListener("change", syncChunkControls);
+
+  // 稀疏模式下分段固定 64KiB（末段按实长），普通分段选择器不可用
+  function syncChunkControls() {
+    const sparse = sparseToggle.checked;
+    sparseHoleMode.disabled = !sparse;
+    const chunkSel = $("#chunk-size");
+    chunkSel.disabled = sparse;
+    if (sparse) chunkSel.value = String(SPARSE.chunkBytes);
+  }
 
   function readFormSpec(kind) {
     const service = serviceInput.value.trim();
@@ -710,6 +844,16 @@
   async function specFromForm(kind) {
     const base = readFormSpec(kind);
     if (!base) return null;
+    const sparse = sparseToggle.checked;
+    if (sparse && sourceMode.value === "file") {      const file = $("#file-input").files[0];
+      if (!file) { toast("请先选择转储文件", "warn"); return null; }
+      if (file.size > SPARSE.maxBytes) {
+        toast(`稀疏上报逻辑大小 ${humanBytes(file.size)} 超过上限 ${SPARSE.maxHuman}`, "error");
+        return null;
+      }
+      return { ...base, sparse: true, holeMode: sparseHoleMode.value || "stream",
+        chunkSize: SPARSE.chunkBytes, blob: file, fileName: file.name };
+    }
     if (sourceMode.value === "file") {
       const file = $("#file-input").files[0];
       if (!file) { toast("请先选择转储文件，或把来源切回“生成内置样例”", "warn"); return null; }
@@ -717,6 +861,16 @@
     }
     const size = Number($("#sample-size").value);
     const nonce = Math.floor(Math.random() * 1e9);
+    if (sparse) {
+      if (size > SPARSE.maxBytes) {
+        toast(`稀疏上报逻辑大小 ${humanBytes(size)} 超过上限 ${SPARSE.maxHuman}`, "error");
+        return null;
+      }
+      const blob = makeSparseSampleBlob(base.service, base.build, size, nonce);
+      return { ...base, sparse: true, holeMode: sparseHoleMode.value || "stream",
+        chunkSize: SPARSE.chunkBytes, blob,
+        fileName: `sparse-${base.service}-${base.build}-${size}B.bin` };
+    }
     const blob = makeSampleBlob(base.service, base.build, size, nonce);
     return { ...base, blob, fileName: `sample-${base.service}-${base.build}-${size}B.bin` };
   }
@@ -734,10 +888,15 @@
     if (!base) return;
     // 交错双发：同服务、同构建、等长但内容不同的两份样例，使用小分段 + 短延迟
     const size = Number($("#sample-size").value);
-    const blobA = makeSampleBlob(base.service, base.build, size, 0xA11A);
-    const blobB = makeSampleBlob(base.service, base.build, size, 0xB22B);
-    const specA = { ...base, kind: "pair", chunkSize: 65536, delayMs: 40, blob: blobA, fileName: `pair-A-${size}B.bin` };
-    const specB = { ...base, kind: "pair", chunkSize: 65536, delayMs: 40, blob: blobB, fileName: `pair-B-${size}B.bin` };
+    const sparse = sparseToggle.checked;
+    const mk = sparse ? makeSparseSampleBlob : makeSampleBlob;
+    const blobA = mk(base.service, base.build, size, 0xA11A);
+    const blobB = mk(base.service, base.build, size, 0xB22B);
+    const common = sparse
+      ? { kind: "pair", sparse: true, holeMode: "stream", chunkSize: SPARSE.chunkBytes, delayMs: 40 }
+      : { kind: "pair", chunkSize: 65536, delayMs: 40 };
+    const specA = { ...base, ...common, blob: blobA, fileName: `pair-A-${size}B.bin` };
+    const specB = { ...base, ...common, blob: blobB, fileName: `pair-B-${size}B.bin` };
     const cardA = new UploadCard(specA);
     const cardB = new UploadCard(specB);
     cardA.start();
